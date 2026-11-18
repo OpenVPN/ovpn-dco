@@ -35,15 +35,21 @@ static int ovpn_tcp_read_sock(read_descriptor_t *desc, struct sk_buff *in_skb,
 
 	rcu_read_lock();
 	sock = rcu_dereference_sk_user_data(sk);
-	rcu_read_unlock();
-
 	if (unlikely(!sock || !sock->peer)) {
+		rcu_read_unlock();
 		pr_err("ovpn: read_sock triggered for socket with no metadata\n");
 		desc->error = -EINVAL;
 		return 0;
 	}
 
+	/* hold the peer while still under RCU, it may be getting deleted */
 	peer = sock->peer;
+	if (unlikely(!ovpn_peer_hold(peer))) {
+		rcu_read_unlock();
+		/* Peer is already being destroyed; stop consuming the stream. */
+		return 0;
+	}
+	rcu_read_unlock();
 
 	while (in_len > 0) {
 		/* no skb allocated means that we have to read (or finish reading) the 2 bytes
@@ -103,11 +109,10 @@ static int ovpn_tcp_read_sock(read_descriptor_t *desc, struct sk_buff *in_skb,
 			 * Queue skb for sending to userspace via recvmsg on the socket
 			 */
 			if (likely(ovpn_opcode_from_skb(peer->tcp.skb, 0) == OVPN_DATA_V2)) {
-				/* hold reference to peer as required by ovpn_recv().
+				/* Extra reference required by ovpn_recv() / decrypt_work.
 				 *
-				 * NOTE: in this context we should already be holding a
-				 * reference to this peer, therefore ovpn_peer_hold() is
-				 * not expected to fail
+				 * NOTE: this cannot fail as this function already holds a
+				 * reference to the peer.
 				 */
 				WARN_ON(!ovpn_peer_hold(peer));
 				status = ovpn_recv(peer->ovpn, peer, peer->tcp.skb);
@@ -140,10 +145,12 @@ next_read:
 		copied += chunk;
 	}
 
+	ovpn_peer_put(peer);
 	return copied;
 err:
 	netdev_err(peer->ovpn->dev, "cannot process incoming TCP data: %d\n", desc->error);
 	ovpn_peer_del(peer, OVPN_DEL_PEER_REASON_TRANSPORT_ERROR);
+	ovpn_peer_put(peer);
 	return 0;
 }
 
